@@ -387,9 +387,82 @@ function Invoke-VMToolsCli {
         }
         $null
     }
-    function Test-PendingReboot {
-        (Test-Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\RebootPending') -or
-        (Test-Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate\Auto Update\RebootRequired')
+    function Test-PendingReboot([switch]$IncludeFileRenames) {
+        if ((Test-Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\RebootPending') -or
+            (Test-Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate\Auto Update\RebootRequired')) { return $true }
+        if ($IncludeFileRenames) {
+            # Drivers and files that were in use are swapped in at the next restart.
+            try { if ((Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager' -ErrorAction Stop).PendingFileRenameOperations) { return $true } } catch { }
+        }
+        $false
+    }
+
+    # Windows Installer holds this mutex while any MSI install is running.
+    function Test-MsiBusy {
+        try { [Threading.Mutex]::OpenExisting('Global\_MSIExecute').Dispose(); $true }
+        catch [Threading.WaitHandleCannotBeOpenedException] { $false }
+        catch { $true }
+    }
+
+    # Reads what has been added to a log file since the last call (MSI logs are UTF-16 or ANSI).
+    function Read-LogTail([string]$Path, $State) {
+        if (-not (Test-Path -LiteralPath $Path)) { return '' }
+        try {
+            $fs = [IO.File]::Open($Path, 'Open', 'Read', 'ReadWrite, Delete')
+            try {
+                if ($fs.Length -le $State.Pos) { return '' }
+                $fs.Position = $State.Pos
+                $buf = New-Object byte[] ([int][Math]::Min(4MB, $fs.Length - $State.Pos))
+                $n = $fs.Read($buf, 0, $buf.Length)
+                if ($null -eq $State.Unicode) { $State.Unicode = ($State.Pos -eq 0 -and $n -ge 2 -and $buf[0] -eq 0xFF -and $buf[1] -eq 0xFE) }
+                if ($State.Unicode -and ($n % 2)) { $n-- }
+                $State.Pos += $n
+                if ($State.Unicode) { [Text.Encoding]::Unicode.GetString($buf, 0, $n) } else { [Text.Encoding]::Default.GetString($buf, 0, $n) }
+            } finally { $fs.Dispose() }
+        } catch { '' }
+    }
+
+    # VMware's setup.exe is a launcher: it unpacks the real setup and starts it as a separate
+    # process, then exits within a second or two. So wait for every process it started (and
+    # anything they start), and for Windows Installer to go idle, not just for setup.exe.
+    # Shows the current install step from the logs while waiting. Returns the MSI result code
+    # from the log, or $null if the log doesn't have one.
+    function Wait-Setup($Proc, [string[]]$Logs, $Sw) {
+        $known = @{}; $known[$Proc.Id] = $true
+        $tails = @{}; foreach ($l in $Logs) { $tails[$l] = [pscustomobject]@{ Pos = 0; Unicode = $null } }
+        $step = 'starting setup'; $result = $null; $i = 0; $lastScan = [long]-1000; $finished = $false
+        while (-not $finished) {
+            if ($Sw.ElapsedMilliseconds - $lastScan -ge 400) {
+                $lastScan = $Sw.ElapsedMilliseconds
+                $procs = @(Get-CimInstance Win32_Process -Property ProcessId, ParentProcessId -ErrorAction SilentlyContinue)
+                do {
+                    $added = $false
+                    foreach ($x in $procs) {
+                        if ($known.ContainsKey([int]$x.ParentProcessId) -and -not $known.ContainsKey([int]$x.ProcessId)) { $known[[int]$x.ProcessId] = $true; $added = $true }
+                    }
+                } while ($added)
+                $alive = @($procs | Where-Object { $known.ContainsKey([int]$_.ProcessId) }).Count
+                # Give Windows Installer a few seconds to start before deciding setup is over.
+                # (The logs are still read once more below, for lines written just before the end.)
+                if (-not $alive -and -not (Test-MsiBusy) -and ($Sw.Elapsed.TotalSeconds -ge 8 -or $null -ne $result)) { $finished = $true }
+            }
+            foreach ($l in $Logs) {
+                $text = Read-LogTail $l $tails[$l]
+                if (-not $text) { continue }
+                foreach ($line in ($text -split "`r?`n")) {
+                    if ($line -match 'Executing op: ActionStart\(Name=([^,)]+)(?:,Description=([^,)]+))?') {
+                        $step = if ($Matches[2]) { $Matches[2] } else { $Matches[1] }
+                    } elseif ($line -match 'Action start [\d:]+: ([\w.]+)\.') { $step = $Matches[1] }
+                    if ($line -match 'Installation success or error status: (\d+)') { $result = [int]$Matches[1] }
+                    elseif ($line -match 'MainEngineThread is returning (\d+)' -and $null -eq $result) { $result = [int]$Matches[1] }
+                }
+            }
+            if ($finished) { break }
+            Write-Status ("        {0}  {1}  {2}" -f $spin[$i++ % 4], (Format-Elapsed $Sw.Elapsed), $step) Cyan
+            Start-Sleep -Milliseconds 250
+        }
+        Write-Status ''; Write-Host "`r" -NoNewline
+        $result
     }
     function Show-Prereqs($sys, $rec) {
         $ok = $true
@@ -494,55 +567,92 @@ function Invoke-VMToolsCli {
         $work = Join-Path $env:TEMP 'vmtools'
         New-Item -ItemType Directory -Force $work | Out-Null
         $exe = Join-Path $work $inst.FileName
-        $log = Join-Path $env:TEMP 'vmtools-install.log'
+        # Two logs: the launcher's own (/l) and Windows Installer's verbose log. The MSI log path
+        # goes inside /v"...", where nested quotes confuse VMware's launcher, so it must have no spaces.
+        $logDir = Join-Path $env:ProgramData 'vmtools'
+        New-Item -ItemType Directory -Force $logDir | Out-Null
+        $setupLog = Join-Path $logDir 'vmtools-setup.log'
+        $msiLog   = Join-Path $logDir 'vmtools-install.log'
+        Remove-Item -LiteralPath $setupLog, $msiLog -Force -ErrorAction SilentlyContinue
+        $msiLogArg = if ($msiLog -notmatch '\s') { " /l*v $msiLog" } else { '' }
         try {
             Write-Line ("  Downloading {0}" -f $inst.FileName) White
             Save-File $inst.Url $exe
             Test-VMwareSignature $exe
             Write-Line
+
+            if (Test-MsiBusy) {
+                $wsw = [Diagnostics.Stopwatch]::StartNew(); $i = 0
+                while ((Test-MsiBusy) -and $wsw.Elapsed.TotalMinutes -lt 10) {
+                    Write-Status ("        {0}  waiting for another installation (e.g. Windows Update) to finish  {1}" -f $spin[$i++ % 4], (Format-Elapsed $wsw.Elapsed)) Yellow
+                    Start-Sleep -Milliseconds 500
+                }
+                Write-Status ''; Write-Host "`r" -NoNewline
+            }
+
             $sw = [Diagnostics.Stopwatch]::StartNew()
+            # VMware's launcher: /s hides its own dialog, /v passes the rest to Windows Installer,
+            # /l logs. REBOOT=R: never restart by itself; we ask afterwards.
             if ($Interactive) {
                 Write-Line '  Starting VMware Tools setup - follow its wizard...' White
-                $p = Start-Process -FilePath $exe -ArgumentList "/v`"/l*v \`"$log\`"`"" -PassThru
+                $setupArgs = "/v`"REBOOT=R$msiLogArg`" /l `"$setupLog`""
+            } elseif ($NoPrompt) {
+                Write-Line ("  {0} silently..." -f $(if ($have) { 'Updating' } else { 'Installing' })) White
+                $setupArgs = "/s /v`"/qn REBOOT=R$msiLogArg`" /l `"$setupLog`""
             } else {
-                Write-Line ("  {0}ing silently..." -f $(if ($have) { 'Updat' } else { 'Install' })) White
-                # InstallShield wrapper: /S silent, /v passes the rest to Windows Installer.
-                # REBOOT=R: never restart by itself; we ask afterwards.
-                $p = Start-Process -FilePath $exe -ArgumentList "/S /v`"/qn REBOOT=R /l*v \`"$log\`"`"" -PassThru
+                # /qb-! = Windows Installer's own progress bar, with no questions and no Cancel button.
+                Write-Line ("  {0} - Windows Installer shows its progress bar, the current step is below..." -f $(if ($have) { 'Updating' } else { 'Installing' })) White
+                $setupArgs = "/s /v`"/qb-! REBOOT=R$msiLogArg`" /l `"$setupLog`""
             }
+            $p = Start-Process -FilePath $exe -ArgumentList $setupArgs -PassThru
             $null = $p.Handle
-            $i = 0
-            while (-not $p.WaitForExit(250)) {
-                Write-Status ("        {0}  {1}" -f $spin[$i++ % 4], (Format-Elapsed $sw.Elapsed)) Cyan
-            }
-            Write-Status ''; Write-Host "`r" -NoNewline
-            $code = [int]$p.ExitCode
+            $result = Wait-Setup $p @($msiLog, $setupLog) $sw
+            $code = if ($null -ne $result) { $result } else { [int]$p.ExitCode }
+
+            # Trust Windows' installed-apps list over exit codes: it says what is really there now.
             $now = Get-InstalledTools
-            $nowText = if ($now) { "$($now.Version)" } else { "$($inst.Version)" }
+            $nowVer = if ($now) { $now.Version } else { $null }
+            $got = ($nowVer -and $nowVer -eq $inst.Version)
             $reboot = $false
-            switch ($code) {
-                0       { Write-Line ("  VMware Tools {0} installed  ({1})" -f $nowText, (Format-Elapsed $sw.Elapsed)) Green }
-                3010    { Write-Line ("  VMware Tools {0} installed - restart Windows to finish." -f $nowText) Yellow; $reboot = $true }
-                1641    { Write-Line ("  VMware Tools {0} installed - setup is restarting Windows." -f $nowText) Yellow }
-                1602    { Write-Line '  Install cancelled.' Yellow }
-                1618    { Write-Line '  Another installation is running. Wait for it to finish, then try again.' Yellow }
-                default { Write-Line ("  Install FAILED: {0} (code {1})" -f (New-Object ComponentModel.Win32Exception $code).Message.TrimEnd('.'), $code) Red }
-            }
+            if ($code -eq 1641) {
+                Write-Line ("  VMware Tools {0} installed - setup is restarting Windows." -f $inst.Version) Yellow
+            } elseif ($code -in 0, 3010 -and $got) {
+                Write-Line ("  VMware Tools {0} installed  ({1})" -f $nowVer, (Format-Elapsed $sw.Elapsed)) Green
+                if ($have) { Write-Line ("        updated from {0}" -f $have) DarkGray }
+                $reboot = ($code -eq 3010) -or (Test-PendingReboot -IncludeFileRenames)
+            } elseif ($code -in 0, 3010) {
+                $still = if ($nowVer) { "still lists VMware Tools $nowVer" } else { 'doesn''t list VMware Tools as installed' }
+                Write-Line ("  Setup finished, but Windows {0} - it didn't install {1}." -f $still, $inst.Version) Red
+                $code = -1
+            } elseif ($code -eq 1602) { Write-Line '  Install cancelled.' Yellow }
+            elseif ($code -eq 1618) { Write-Line '  Another installation is running. Wait for it to finish, then try again.' Yellow }
+            else { Write-Line ("  Install FAILED: {0} (code {1})" -f (New-Object ComponentModel.Win32Exception $code).Message.TrimEnd('.'), $code) Red }
+
             if ($code -in 0, 3010, 1641, 1602) {
-                Remove-Item -LiteralPath $log -Force -ErrorAction SilentlyContinue
+                Remove-Item -LiteralPath $setupLog, $msiLog -Force -ErrorAction SilentlyContinue
             } else {
-                $why = Select-String -LiteralPath $log -Pattern 'Error \d{4}\.[^\r\n]*|Launch condition[^\r\n]*' -Encoding Unicode -ErrorAction SilentlyContinue |
-                       Select-Object -First 1 | ForEach-Object { $_.Matches[0].Value.Trim() }
-                if ($why) { Write-Line ("  Reason: {0}" -f $why) Yellow }
-                Write-Line ("  Installer log: {0}" -f $log) DarkGray
+                # Show the installer's own reason if a log has one.
+                $why = $null
+                foreach ($l in $msiLog, $setupLog) {
+                    if ($why -or -not (Test-Path -LiteralPath $l)) { continue }
+                    $t = Read-LogTail $l ([pscustomobject]@{ Pos = 0; Unicode = $null })
+                    $m = [regex]::Match($t, '(?m)(Error \d{4}\.[^\r\n]*|Launch condition[^\r\n]*|Setup cannot[^\r\n]*|This program requires[^\r\n]*)')
+                    if ($m.Success) { $why = $m.Value.Trim() }
+                }
+                if ($why) { Write-Line ("  Reason: {0}" -f (Limit-Text $why 300)) Yellow }
+                foreach ($l in $msiLog, $setupLog) { if (Test-Path -LiteralPath $l) { Write-Line ("  Log: {0}" -f $l) DarkGray } }
             }
             $script:state = $null
             if ($reboot) {
                 Write-Line
+                Write-Line '  Windows needs a restart to finish: the new VMware drivers load after it.' Yellow
                 if ($AutoReboot) {
                     Write-Line '  Restarting in 15 seconds (Ctrl+C to cancel)...' Yellow
                     Start-Sleep -Seconds 15; Restart-Computer -Force
-                } elseif (-not $NoPrompt -and (Read-YesNo 'Restart now?' $false)) { Restart-Computer -Force }
+                } elseif (-not $NoPrompt) {
+                    if (Read-YesNo 'Restart now?' $true) { Write-Line '  Restarting...' Yellow; Restart-Computer -Force }
+                    else { Write-Line '  Restart later: press r in the menu, or restart from Start.' DarkGray }
+                } else { Write-Line '  Restart it when convenient (or use -AutoReboot).' DarkGray }
             }
         } catch {
             Write-Status ''; Write-Host "`r" -NoNewline

@@ -67,9 +67,12 @@ On a PC that isn't a VMware VM, it says so and doesn't install anything (VMware'
 2. Asks before it changes anything. If the recommended version is already installed, it just says so.
 3. Downloads the installer with a progress bar (percent, MB done / total, speed).
 4. Checks the installer's digital signature is valid and from VMware or Broadcom. If it isn't, nothing is run.
-5. Installs silently (`/S /v"/qn REBOOT=R"`) with a live timer. The network adapter and display drivers are updated, so the network can drop for a few seconds and RDP may reconnect. The install carries on regardless.
-6. Shows the result in plain words. If it failed, it shows the reason from the installer's log and keeps the log at `%TEMP%\vmtools-install.log`.
-7. Offers a restart if one is needed.
+5. Installs with Windows Installer's own progress bar and no questions (`/s /v"/qb-! REBOOT=R"`), while the console shows the elapsed time and the current step (for example *Copying new files*). The network adapter and display drivers are updated, so the network can drop for a few seconds and RDP may reconnect. The install carries on regardless.
+6. Waits until setup has really finished. VMware's `setup.exe` is only a launcher: it starts the real setup and exits within a second or two, so vmtools waits for everything it started and for Windows Installer to go idle.
+7. Checks Windows' installed-apps list to confirm the new version is really installed, rather than trusting the exit code. If it failed, it shows the reason from the logs and keeps them in `C:\ProgramData\vmtools\`.
+8. Asks **Restart now? (Y/n)** when a restart is needed, which it usually is: the new drivers load after it.
+
+With `-Install` (no menu) it installs fully silently (`/qn`) and doesn't ask about restarting; add `-AutoReboot` to restart after 15 s.
 
 VMware's setup doesn't downgrade. If a newer version than the recommended one is installed, it says so and suggests option 6 first.
 
