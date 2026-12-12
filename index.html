@@ -206,9 +206,19 @@ function Invoke-VMToolsCli {
         # ("13.1.10.xxxxx (build-25901045)").
         if (-not $build -or $build -eq '0') {
             $build = ''
-            $tb = Join-Path $path 'VMwareToolboxCmd.exe'
-            if (Test-Path -LiteralPath $tb) {
-                try { $o = (& $tb -v 2>$null) -join ' '; if ($o -match 'build-(\d+)') { $build = $Matches[1] } } catch { }
+            foreach ($exe in 'vmtoolsd.exe', 'VMwareToolboxCmd.exe') {
+                $fp = Join-Path $path $exe
+                if ($build -or -not (Test-Path -LiteralPath $fp)) { continue }
+                try {
+                    $vi = (Get-Item -LiteralPath $fp).VersionInfo
+                    if ("$($vi.ProductVersion) $($vi.FileVersion)" -match 'build-?\s*(\d{6,})') { $build = $Matches[1] }
+                } catch { }
+            }
+            if (-not $build) {
+                $tb = Join-Path $path 'VMwareToolboxCmd.exe'
+                if (Test-Path -LiteralPath $tb) {
+                    try { $o = (& $tb -v 2>&1) -join ' '; if ($o -match 'build-?\s*(\d{6,})') { $build = $Matches[1] } } catch { }
+                }
             }
         }
         [pscustomobject]@{
@@ -539,7 +549,10 @@ function Invoke-VMToolsCli {
         $pt = $s.Platform.Name; if ($s.Platform.Source) { $pt += "  ($($s.Platform.Source))" }
         Write-Field 'Platform' $pt $pc
         if ($s.Tools) {
-            $tt = "VMware Tools $($s.Tools.Version)"; if ($s.Tools.Build) { $tt += " build $($s.Tools.Build)" }
+            $tb = $s.Tools.Build
+            # Each release has one build number, so the same version as the installer has its build.
+            if (-not $tb -and $s.Installer -and $s.Tools.Version -eq $s.Installer.Version) { $tb = $s.Installer.Build }
+            $tt = "VMware Tools $($s.Tools.Version)"; if ($tb) { $tt += " build $tb" }
             Write-Field 'Installed' ("{0}  (service {1})" -f $tt, $s.Tools.Service)
         } else { Write-Field 'Installed' 'VMware Tools is not installed' Yellow }
         if ($s.Installer) {
