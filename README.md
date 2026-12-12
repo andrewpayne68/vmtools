@@ -8,29 +8,7 @@ Run it inside a Windows virtual machine on VMware ESXi / vSphere, Workstation, F
 
 It elevates itself if needed (UAC prompt, then continues in an admin Windows Terminal tab), shows what it found, and opens a menu:
 
-```
-  Computer:     SERVER2022-VM1
-  Windows:      Windows Server 2022 Standard 21H2  (build 20348.2849, x64)
-  Platform:     VMware ESX 8.0.3 build-25205845  (reported by the host)
-  Installed:    VMware Tools 12.5.4 build 24964629  (service Running)
-  Recommended:  VMware Tools 13.1.10 build 25901045
-  Installer:    VMware-tools-13.1.10-25901045-x64.exe
-
-  Update available: 12.5.4 -> 13.1.10
-
-  VMWARE TOOLS MENU
-  ---------------------------------------------------------------
-    1  Install or Update VMware Tools (recommended version)
-    2  VMware Tools Status and Recommendation
-    3  Install a Specific Version
-    4  Download Installer or ISO Only
-    5  Check Prerequisites
-    6  Uninstall VMware Tools
-    7  Add 'vmtools' Command
-
-    r  Reboot
-    q  Quit
-```
+![vmtools in Windows Terminal on a Windows 11 IoT Enterprise LTSC 24H2 VM: platform VMware ESX 8.0.3 reported by the host, VMware Tools 13.1.10 installed and up to date, then the VMWARE TOOLS MENU: 1 Install or Update VMware Tools (recommended version), 2 VMware Tools Status and Recommendation, 3 Install a Specific Version, 4 Download Installer or ISO Only, 5 Check Prerequisites, 6 Uninstall VMware Tools, 7 Add 'vmtools' Command, r Reboot, q Quit](menu.png)
 
 ## Which version it recommends
 
