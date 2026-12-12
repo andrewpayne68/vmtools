@@ -89,6 +89,16 @@ function Invoke-VMToolsCli {
         $n = [int][Math]::Round($Pct / 100 * $Width)
         ($FULL * $n) + ($LIGHT * ($Width - $n))
     }
+    # Word-wraps text to the window, indenting the continuation lines.
+    function Write-Wrapped([string]$Text, [string]$First = '  ', [string]$Rest = '  ', [ConsoleColor]$Color = 'Gray') {
+        $max = [Math]::Max(30, (Get-ConsoleWidth) - 2)
+        $line = $First
+        foreach ($word in ($Text -split '\s+' | Where-Object { $_ })) {
+            if ($line.Trim() -and ($line.Length + 1 + $word.Length) -gt $max) { Write-Line $line.TrimEnd() $Color; $line = $Rest }
+            $line += $(if ($line.EndsWith(' ')) { '' } else { ' ' }) + $word
+        }
+        if ($line.Trim()) { Write-Line $line.TrimEnd() $Color }
+    }
     function Write-Heading([string]$Text) { Write-Line ("  {0}" -f $Text.ToUpper()) Green; Write-Line }
     function Write-Field([string]$Name, [string]$Value, [ConsoleColor]$Color = 'White') {
         Write-Line ('  {0,-14}' -f "$Name`:") DarkGray -NoNewline
@@ -191,6 +201,15 @@ function Invoke-VMToolsCli {
         $v = $null; $build = ''
         if ("$($e.DisplayVersion)" -match '^(\d+)\.(\d+)\.(\d+)(?:\.(\d+))?') {
             $v = [version]("{0}.{1}.{2}" -f $Matches[1], $Matches[2], $Matches[3]); $build = $Matches[4]
+        }
+        # Windows lists 13.x as e.g. 13.1.10.0, so ask VMware Tools for the real build number
+        # ("13.1.10.xxxxx (build-25901045)").
+        if (-not $build -or $build -eq '0') {
+            $build = ''
+            $tb = Join-Path $path 'VMwareToolboxCmd.exe'
+            if (Test-Path -LiteralPath $tb) {
+                try { $o = (& $tb -v 2>$null) -join ' '; if ($o -match 'build-(\d+)') { $build = $Matches[1] } } catch { }
+            }
         }
         [pscustomobject]@{
             Version     = $v
@@ -530,8 +549,13 @@ function Invoke-VMToolsCli {
             Write-Field 'Installer' $s.Installer.FileName DarkGray
         } elseif ($s.Rec.Supported) { Write-Field 'Recommended' "couldn't find a matching installer" Red }
         Write-Line
-        Write-Line ("  {0}" -f $s.Rec.Reason) $(if ($s.Rec.Supported) { 'Gray' } else { 'Yellow' })
-        foreach ($n in $s.Rec.Notes) { Write-Line ("  - {0}" -f $n) DarkGray }
+        Write-Wrapped $s.Rec.Reason '  ' '  ' $(if ($s.Rec.Supported) { 'Gray' } else { 'Yellow' })
+        foreach ($n in $s.Rec.Notes) {
+            # The vTPM advice is already met when 13.1.0 or later is recommended or installed.
+            if ($n -match 'vTPM' -and (($s.Installer -and $s.Installer.Version -ge [version]'13.1.0') -or
+                ($s.Tools -and $s.Tools.Version -and $s.Tools.Version -ge [version]'13.1.0'))) { continue }
+            Write-Wrapped $n '  - ' '    ' DarkGray
+        }
         Write-Line
         if ($s.Tools -and $s.Installer -and $s.Tools.Version) {
             if ($s.Tools.Version -lt $s.Installer.Version) { Write-Line ("  Update available: {0} -> {1}" -f $s.Tools.Version, $s.Installer.Version) Yellow }

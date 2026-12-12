@@ -11,7 +11,7 @@ It elevates itself if needed (UAC prompt, then continues in an admin Windows Ter
 ```
   Computer:     SERVER2022-VM1
   Windows:      Windows Server 2022 Standard 21H2  (build 20348.2849, x64)
-  Platform:     VMware ESXi 8.0.3 build-24022510  (reported by the host)
+  Platform:     VMware ESX 8.0.3 build-25205845  (reported by the host)
   Installed:    VMware Tools 12.5.4 build 24964629  (service Running)
   Recommended:  VMware Tools 13.1.10 build 25901045
   Installer:    VMware-tools-13.1.10-25901045-x64.exe
@@ -51,7 +51,7 @@ For a Windows type it hasn't seen yet, it looks back through older releases unti
 
 It works out which VMware product the VM runs on:
 
-1. If VMware Tools is already installed, it asks the host (`VMwareToolboxCmd stat raw text session`), which gives the exact product and version, for example *VMware ESXi 8.0.3*.
+1. If VMware Tools is already installed, it asks the host (`VMwareToolboxCmd stat raw text session`), which gives the exact product and version, for example *VMware ESX 8.0.3 build-25205845*.
 2. Otherwise it reads the VM's BIOS UUID. ESXi VMs get one starting `42`, and Workstation, Fusion and Player VMs one starting `56 4d`. This is shown as "likely".
 
 The version it recommends is the same on both. Each product gets its own notes:
